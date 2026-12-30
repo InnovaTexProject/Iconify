@@ -1,0 +1,46 @@
+name: Build InnovaTex Release APK
+
+on:
+  push:
+    branches: [ "innovatex-fix" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build Standard Release APK (InnovaTex Patch)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Increase Gradle heap
+        run: |
+          mkdir -p ~/.gradle
+          echo "org.gradle.jvmargs=-Xmx6g -XX:+UseG1GC -Dfile.encoding=UTF-8" >> ~/.gradle/gradle.properties
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Build Standard Release APK
+        run: ./gradlew assembleStandardRelease
+
+      - name: Rename APK
+        run: |
+          mkdir -p out
+          cp app/build/outputs/apk/standard/release/*.apk out/Iconify-v8.0.0-InnovaTex-Release.apk
+          ls -lh out/
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Iconify-v8.0.0-InnovaTex-Release
+          path: out/Iconify-v8.0.0-InnovaTex-Release.apk
+          if-no-files-found: error

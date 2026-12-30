@@ -4,6 +4,9 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Color
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.view.View
 import android.widget.LinearLayout
 import androidx.core.graphics.ColorUtils
 import com.drdisagree.iconify.data.common.Const.SYSTEMUI_PACKAGE
@@ -17,6 +20,7 @@ import com.drdisagree.iconify.xposed.core.hook.proceedWithArgs
 import com.drdisagree.iconify.xposed.core.log.log
 import com.drdisagree.iconify.xposed.core.reflect.MemberResolver
 import com.drdisagree.iconify.xposed.core.reflect.callMethod
+import com.drdisagree.iconify.xposed.core.reflect.callMethodSilently
 import com.drdisagree.iconify.xposed.core.reflect.findClass
 import com.drdisagree.iconify.xposed.core.reflect.getField
 import com.drdisagree.iconify.xposed.core.reflect.getFieldSilently
@@ -25,6 +29,7 @@ import com.drdisagree.iconify.xposed.core.resources.ResourceHookManager
 import com.drdisagree.iconify.xposed.modules.extras.callbacks.DozeCallback
 import com.drdisagree.iconify.xposed.modules.extras.utils.misc.ComposeViewHost
 import com.drdisagree.iconify.xposed.utils.XPrefs.Xprefs
+import java.lang.reflect.Field
 import java.util.WeakHashMap
 import kotlin.math.roundToInt
 
@@ -35,10 +40,17 @@ class QSTransparency(context: Context) : ModPack(context) {
     private var qsTransparencyActive = false
     private var onlyNotifTransparencyActive = false
     private var keepLockScreenShade = false
-    private var qsAlpha = 60f
+    private var qsAlpha = 0.60f
     private var blurEnabled = false
     private var blurRadius = 23
     private var quickSettingsController: Any? = null
+    private var scrimController: Any? = null
+    private var scrimFieldsClass: Class<*>? = null
+    private var scrimInFrontField: Field? = null
+    private var scrimBehindField: Field? = null
+    private var notificationsScrimField: Field? = null
+    private var scrimStateField: Field? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val notificationScrimAlphas = WeakHashMap<Any, Any>()
 
     override fun updatePrefs(vararg key: String) {
@@ -47,7 +59,7 @@ class QSTransparency(context: Context) : ModPack(context) {
             onlyNotifTransparencyActive = Build.VERSION.SDK_INT < 37 &&
                     getBoolean(XposedKey.NOTIFICATION_TRANSPARENCY)
             keepLockScreenShade = getBoolean(XposedKey.LOCKSCREEN_SHADE)
-            qsAlpha = getFloat(XposedKey.QUICK_SETTINGS_ALPHA_LEVEL) / 100f
+            qsAlpha = (getFloat(XposedKey.QUICK_SETTINGS_ALPHA_LEVEL) / 100f).coerceIn(0f, 1f)
             blurEnabled = getBoolean(XposedKey.QUICK_SETTINGS_BLUR)
             blurRadius = getInt(XposedKey.QUICK_SETTINGS_BLUR_RADIUS)
         }
@@ -55,7 +67,11 @@ class QSTransparency(context: Context) : ModPack(context) {
         when (key.firstOrNull()) {
             XposedKey.QUICK_SETTINGS_TRANSPARENCY.name,
             XposedKey.NOTIFICATION_TRANSPARENCY.name,
-            XposedKey.QUICK_SETTINGS_ALPHA_LEVEL.name -> updateQsScrimRadius()
+            XposedKey.LOCKSCREEN_SHADE.name,
+            XposedKey.QUICK_SETTINGS_ALPHA_LEVEL.name -> {
+                updateQsScrimRadius()
+                refreshScrimColors()
+            }
         }
     }
 
@@ -86,48 +102,63 @@ class QSTransparency(context: Context) : ModPack(context) {
         val scrimControllerClass = findClass("$SYSTEMUI_PACKAGE.statusbar.phone.ScrimController")
 
         scrimControllerClass
+            .hookConstructor()
+            .suppressError()
+            .runAfter { chain, _ -> scrimController = chain.thisObject }
+
+        scrimControllerClass
             .hookMethod("updateScrimColor")
             .suppressError()
             .intercept { chain ->
                 chain.proceedWithArgs { args ->
                     if (!qsTransparencyActive && !onlyNotifTransparencyActive) return@proceedWithArgs
 
-                    val alphaIndex = if (args[2] is Float) 2 else 1
-                    val scrimState = chain.thisObject.getField("mState").toString()
+                    val alphaIndex = args.indexOfFirst { it is Float }
+                    if (alphaIndex == -1) return@proceedWithArgs
+
+                    val thisObj = chain.thisObject ?: return@proceedWithArgs
+                    val clazz = thisObj.javaClass
+                    if (scrimFieldsClass !== clazz) {
+                        scrimFieldsClass = clazz
+                        scrimInFrontField = runCatching {
+                            MemberResolver.findField(clazz, "mScrimInFront")
+                        }.getOrNull()
+                        scrimBehindField = runCatching {
+                            MemberResolver.findField(clazz, "mScrimBehind")
+                        }.getOrNull()
+                        notificationsScrimField = runCatching {
+                            MemberResolver.findField(clazz, "mNotificationsScrim")
+                        }.getOrNull()
+                        scrimStateField = runCatching {
+                            MemberResolver.findField(clazz, "mState")
+                        }.getOrNull()
+                    }
+
+                    val scrimState = scrimStateField?.get(thisObj)?.toString()
+                        ?: thisObj.getField("mState").toString()
 
                     if (scrimState == "KEYGUARD") {
                         if (!keepLockScreenShade) args[alphaIndex] = 0.0f
                     } else if (scrimState.contains("BOUNCER")) {
-                        args[alphaIndex] = args[alphaIndex] as Float * keyguardAlpha
+                        args[alphaIndex] = (args[alphaIndex] as Float) * keyguardAlpha
                     } else {
-                        val scrimName = when (args[0]) {
-                            MemberResolver.findField(
-                                chain.thisObject.javaClass,
-                                "mScrimInFront"
-                            )[chain.thisObject] -> "front_scrim"
-
-                            MemberResolver.findField(
-                                chain.thisObject.javaClass,
-                                "mScrimBehind"
-                            )[chain.thisObject] -> "behind_scrim"
-
-                            MemberResolver.findField(
-                                chain.thisObject.javaClass,
-                                "mNotificationsScrim"
-                            )[chain.thisObject] -> "notifications_scrim"
-
+                        val scrimArg = args.firstOrNull { it is View } ?: args.firstOrNull()
+                        val scrimName = when (scrimArg) {
+                            scrimInFrontField?.get(thisObj) -> "front_scrim"
+                            scrimBehindField?.get(thisObj) -> "behind_scrim"
+                            notificationsScrimField?.get(thisObj) -> "notifications_scrim"
                             else -> "unknown_scrim"
                         }
 
                         when (scrimName) {
                             "behind_scrim" -> {
                                 if (!onlyNotifTransparencyActive) {
-                                    args[alphaIndex] = args[alphaIndex] as Float * qsAlpha
+                                    args[alphaIndex] = (args[alphaIndex] as Float) * qsAlpha
                                 }
                             }
 
                             "notifications_scrim" -> {
-                                args[alphaIndex] = args[alphaIndex] as Float * qsAlpha
+                                args[alphaIndex] = (args[alphaIndex] as Float) * qsAlpha
                             }
 
                             else -> {}
@@ -274,20 +305,33 @@ class QSTransparency(context: Context) : ModPack(context) {
     }
 
     private fun updateQsScrimRadius() {
-        if (quickSettingsController == null) return
+        val controller = quickSettingsController ?: return
 
-        quickSettingsController.setField(
-            "mScrimCornerRadius",
-            mContext.resources.getDimensionPixelSize(
-                mContext.resources.getIdentifier(
-                    "notification_scrim_corner_radius",
-                    "dimen",
-                    mContext.packageName
+        runCatching {
+            controller.setField(
+                "mScrimCornerRadius",
+                mContext.resources.getDimensionPixelSize(
+                    mContext.resources.getIdentifier(
+                        "notification_scrim_corner_radius",
+                        "dimen",
+                        mContext.packageName
+                    )
                 )
             )
-        )
 
-        quickSettingsController.callMethod("setClippingBounds")
+            controller.callMethod("setClippingBounds")
+        }
+    }
+
+    private fun refreshScrimColors() {
+        val controller = scrimController ?: return
+
+        mainHandler.post {
+            runCatching {
+                controller.callMethodSilently("updateThemeColors")
+                controller.callMethodSilently("updateScrims")
+            }
+        }
     }
 
     private fun setBlurRadius() {
